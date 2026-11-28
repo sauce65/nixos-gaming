@@ -11,6 +11,15 @@ let
   prefixDir = "$HOME/Games/bellum";
   launcherExe = "drive_c/users/steamuser/AppData/Local/Astarte Industries/Astarte Launcher/AstarteLauncher.exe";
 
+  # Proton for both prefix init and the game. Pinned because GE-Proton11-14
+  # hangs the GPU around map load (Xid 109 CTX SWITCH TIMEOUT + Xid 31 MMU
+  # fault, five times in Nov 2026) and 11-12 runs clean. umu looks the name
+  # up in ~/.local/share/Steam/compatibilitytools.d and never downloads a
+  # named build, so this one must already be there. `PROTONPATH=GE-Proton
+  # bellum` still runs the newest GE; once one survives a training-server
+  # spawn, set this back to "GE-Proton".
+  defaultProton = "GE-Proton11-12-x86_64";
+
   bellum-bootstrap = pkgs.writeShellApplication {
     name = "bellum-bootstrap";
     runtimeInputs = with pkgs; [
@@ -38,7 +47,7 @@ let
 
       mkdir -p "$WINEPREFIX"
       export WINEPREFIX WINEARCH="win64" GAMEID="bellum"
-      export PROTONPATH="''${PROTONPATH:-GE-Proton}"
+      export PROTONPATH="''${PROTONPATH:-${defaultProton}}"
 
       echo "==> Initializing prefix"
       umu-run wineboot -u
@@ -99,14 +108,13 @@ let
       fi
 
       export WINEPREFIX GAMEID="bellum"
-      export PROTONPATH="''${PROTONPATH:-GE-Proton}"
+      export PROTONPATH="''${PROTONPATH:-${defaultProton}}"
 
       # Sidekick self-exits a few seconds after the launcher window goes away.
       bellum-cursor-fix astarte &
 
-      # gamerun supplies WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS,
-      # VKD3D_CONFIG=breadcrumbs, and all the logging knobs via the
-      # gamelogs.games.bellum profile declared below.
+      # gamerun supplies WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS and all the
+      # logging knobs via the gamelogs.games.bellum profile declared below.
       exec gamerun bellum "$@" -- umu-run "$LAUNCHER"
     '';
   };
