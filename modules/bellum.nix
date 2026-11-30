@@ -6,8 +6,10 @@
 # Usage:
 #   bellum-bootstrap ~/Games/bellum ~/Downloads/AstarteLauncher-amd64-installer.exe
 #   bellum            # launch (or click "Bellum" in app menu)
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 let
+  cfg = config.programs.bellum;
+
   prefixDir = "$HOME/Games/bellum";
   launcherExe = "drive_c/users/steamuser/AppData/Local/Astarte Industries/Astarte Launcher/AstarteLauncher.exe";
 
@@ -19,6 +21,13 @@ let
   # bellum` still runs the newest GE; once one survives a training-server
   # spawn, set this back to "GE-Proton".
   defaultProton = "GE-Proton11-12-x86_64";
+
+  # Empty when reportedVideoMemoryMiB is unset, so the default wrapper is
+  # unchanged. The caller's DXVK_CONFIG goes after ours because DXVK applies
+  # entries in order, so whatever is set at launch wins.
+  dxvkConfigExport = lib.optionalString (cfg.reportedVideoMemoryMiB != null) ''
+    export DXVK_CONFIG="dxgi.maxDeviceMemory = ${toString cfg.reportedVideoMemoryMiB}''${DXVK_CONFIG:+; $DXVK_CONFIG}"
+  '';
 
   bellum-bootstrap = pkgs.writeShellApplication {
     name = "bellum-bootstrap";
@@ -109,7 +118,7 @@ let
 
       export WINEPREFIX GAMEID="bellum"
       export PROTONPATH="''${PROTONPATH:-${defaultProton}}"
-
+      ${dxvkConfigExport}
       # Sidekick self-exits a few seconds after the launcher window goes away.
       bellum-cursor-fix astarte &
 
@@ -135,66 +144,84 @@ in
   # gamelogs with it rather than depending on the consumer's import order.
   imports = [ ./gamelogs.nix ];
 
-  environment.systemPackages = [
-    bellum-bootstrap
-    bellum
-    bellum-desktop
-    pkgs.umu-launcher
-    pkgs.wineWow64Packages.staging
-    pkgs.winetricks
-    pkgs.cabextract
-  ];
+  options.programs.bellum.reportedVideoMemoryMiB = lib.mkOption {
+    type = lib.types.nullOr lib.types.ints.positive;
+    default = null;
+    example = 12288;
+    description = ''
+      Video memory, in MiB, that the game is told the GPU has (DXVK's
+      `dxgi.maxDeviceMemory`). Bellum sizes part of its streaming memory from
+      this figure and otherwise assumes the whole card is its own. NVIDIA's
+      Linux driver can't move VRAM out to system RAM, so on a 16 GB card a map
+      load can run it out: the picture freezes, or the game quits with "Out of
+      video memory". The game plans by this number; it is not a hard limit. A
+      DXVK_CONFIG set at launch still overrides it. `null` reports the card's
+      real size.
+    '';
+  };
 
-  # gamelogs harness — declarative log-capture profile. The bellum wrapper
-  # `exec gamerun bellum -- umu-run "$LAUNCHER"`s through this; gamerun
-  # mirrors the internal log files into the run dir and sets the env knobs.
-  gamelogs.games.bellum = {
-    wrapperOf = "umu-run";
-    engine = "ue5";
-    # EAC/EOS-protected competitive shooter: block gamerun from injecting
-    # obs-vkcapture/MangoHud Vulkan layers (--record/--bench) that the anti-cheat
-    # can flag as tampering. Record via OBS PipeWire compositor capture instead.
-    antiCheat = true;
-    internalPaths = [
-      # UE5 game log + auto-rotated backups.
-      "$WINEPREFIX/drive_c/users/steamuser/AppData/Local/Project_Bellum/Saved/Logs/Project_Bellum.log"
-      # Astarte launcher logs.
-      "$WINEPREFIX/drive_c/users/steamuser/AppData/Roaming/Astarte Industries/Astarte Launcher/logs/out.log"
-      "$WINEPREFIX/drive_c/users/steamuser/AppData/Roaming/Astarte Industries/Astarte Launcher/logs/error.log"
-      # Bootstrap winetricks log (one-shot, but cheap to mirror).
-      "$WINEPREFIX/winetricks.log"
+  config = {
+    environment.systemPackages = [
+      bellum-bootstrap
+      bellum
+      bellum-desktop
+      pkgs.umu-launcher
+      pkgs.wineWow64Packages.staging
+      pkgs.winetricks
+      pkgs.cabextract
     ];
-    crashBundleDirs = [
-      # UE5 writes a per-incident UECC-Windows-* dir here on every fatal
-      # error, containing CrashContext.runtime-xml + UEMinidump.dmp + a
-      # frozen Project_Bellum.log snapshot. gamerun mirrors any bundle
-      # whose mtime falls inside the run window.
-      "$WINEPREFIX/drive_c/users/steamuser/AppData/Local/Project_Bellum/Saved/Crashes"
-    ];
-    extraEnv = {
-      # WebView2 SIGSYS workaround. The --service-sandbox-type=service flag
-      # Chromium 147+ adds to utility subprocesses (e.g. storage.mojom.StorageService)
-      # overrides --disable-seccomp-filter-sandbox alone, re-installing the BPF
-      # filter that traps wine64-preloader's arch_prctl(ARCH_SET_FS) at _start+38.
-      # --no-sandbox disables all sandbox layers globally; we keep the seccomp
-      # flag alongside as defense-in-depth.
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--no-sandbox --disable-seccomp-filter-sandbox";
-      # Force wine off the futex-based fsync backend onto eventfd-based
-      # esync. fsync's fsync_free_shm_idx hit a shm-index double-free from
-      # a raced get_cached_object cache lookup ~2h into a session, killing
-      # wineserver and freezing both the launcher and the game (entire
-      # prefix's NT kernel was gone, so every futex wait stranded). esync
-      # implements the same Windows primitives with no known equivalent
-      # race. Cost is one eventfd per kernel object — negligible at our
-      # ulimit, sub-1% frame-time impact in practice.
-      PROTON_NO_FSYNC = "1";
-      # Wine logging off. Since EAC's 2026-11 linux64 module, the gamelogs
-      # default WINEDEBUG=+module crashes the game before its first frame:
-      # the module calls LdrRegisterDllNotification from inside a unix-side
-      # syscall, and that TRACE re-enters __wine_unix_call_dispatcher on the
-      # same kernel stack (SEGV in __wine_syscall_dispatcher). `--debug`
-      # forces +module back on and crashes the same way.
-      WINEDEBUG = "-all";
+
+    # gamelogs harness — declarative log-capture profile. The bellum wrapper
+    # `exec gamerun bellum -- umu-run "$LAUNCHER"`s through this; gamerun
+    # mirrors the internal log files into the run dir and sets the env knobs.
+    gamelogs.games.bellum = {
+      wrapperOf = "umu-run";
+      engine = "ue5";
+      # EAC/EOS-protected competitive shooter: block gamerun from injecting
+      # obs-vkcapture/MangoHud Vulkan layers (--record/--bench) that the anti-cheat
+      # can flag as tampering. Record via OBS PipeWire compositor capture instead.
+      antiCheat = true;
+      internalPaths = [
+        # UE5 game log + auto-rotated backups.
+        "$WINEPREFIX/drive_c/users/steamuser/AppData/Local/Project_Bellum/Saved/Logs/Project_Bellum.log"
+        # Astarte launcher logs.
+        "$WINEPREFIX/drive_c/users/steamuser/AppData/Roaming/Astarte Industries/Astarte Launcher/logs/out.log"
+        "$WINEPREFIX/drive_c/users/steamuser/AppData/Roaming/Astarte Industries/Astarte Launcher/logs/error.log"
+        # Bootstrap winetricks log (one-shot, but cheap to mirror).
+        "$WINEPREFIX/winetricks.log"
+      ];
+      crashBundleDirs = [
+        # UE5 writes a per-incident UECC-Windows-* dir here on every fatal
+        # error, containing CrashContext.runtime-xml + UEMinidump.dmp + a
+        # frozen Project_Bellum.log snapshot. gamerun mirrors any bundle
+        # whose mtime falls inside the run window.
+        "$WINEPREFIX/drive_c/users/steamuser/AppData/Local/Project_Bellum/Saved/Crashes"
+      ];
+      extraEnv = {
+        # WebView2 SIGSYS workaround. The --service-sandbox-type=service flag
+        # Chromium 147+ adds to utility subprocesses (e.g. storage.mojom.StorageService)
+        # overrides --disable-seccomp-filter-sandbox alone, re-installing the BPF
+        # filter that traps wine64-preloader's arch_prctl(ARCH_SET_FS) at _start+38.
+        # --no-sandbox disables all sandbox layers globally; we keep the seccomp
+        # flag alongside as defense-in-depth.
+        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--no-sandbox --disable-seccomp-filter-sandbox";
+        # Force wine off the futex-based fsync backend onto eventfd-based
+        # esync. fsync's fsync_free_shm_idx hit a shm-index double-free from
+        # a raced get_cached_object cache lookup ~2h into a session, killing
+        # wineserver and freezing both the launcher and the game (entire
+        # prefix's NT kernel was gone, so every futex wait stranded). esync
+        # implements the same Windows primitives with no known equivalent
+        # race. Cost is one eventfd per kernel object — negligible at our
+        # ulimit, sub-1% frame-time impact in practice.
+        PROTON_NO_FSYNC = "1";
+        # Wine logging off. Since EAC's 2026-11 linux64 module, the gamelogs
+        # default WINEDEBUG=+module crashes the game before its first frame:
+        # the module calls LdrRegisterDllNotification from inside a unix-side
+        # syscall, and that TRACE re-enters __wine_unix_call_dispatcher on the
+        # same kernel stack (SEGV in __wine_syscall_dispatcher). `--debug`
+        # forces +module back on and crashes the same way.
+        WINEDEBUG = "-all";
+      };
     };
   };
 }
